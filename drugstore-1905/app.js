@@ -45,7 +45,7 @@ const S = {
 // La version de la app. Al abrirla (o al volver a ella) se fija si hay una
 // nueva publicada y, si la hay, se recarga sola: en el iPhone la app queda
 // abierta en memoria y si no, seguiria la vieja por dias.
-const VERSION_APP = '13.29'
+const VERSION_APP = '13.43'
 const $app = document.getElementById('app')
 const $tooltip = document.getElementById('tooltip')
 
@@ -407,18 +407,22 @@ async function buscarCodigo (codigo, sucursalId) {
 // --- las ordenes (lo que se le pide a la caja) --------------------------------------
 
 const NOMBRE_ORDEN = {
+  empleado_celular: 'Celular de un empleado',
   reporte: 'Reporte',
   cierre_semana_previsualizar: 'Calcular cierre semanal', cierre_semana_mercadopago: 'Mercado Pago', cierre_mes_previsualizar: 'Calcular cierre mensual',
   ventas_dia: 'Ventas de un día',
+  movimientos_producto: 'Movimientos de un producto',
+  recepciones_historial: 'Historial de recepciones',
+  cuenta_detalle: 'Resumen de cuenta',
   producto: 'Cambio de producto', stock: 'Ajuste de stock', stock_negativos_cero: 'Negativos puestos en cero', perdida_registrar: 'Pérdida registrada', perdida_anular: 'Pérdida anulada', aumento: 'Aumento de precios', producto_nuevo: 'Producto nuevo',
   promo_estado: 'Promo', promo_borrar: 'Borrar promo', promo_guardar: 'Promo nueva', anular_venta: 'Anular venta', devolver_mp: 'Devolver por Mercado Pago', anulacion_rechazar: 'No anular',
-  cliente_guardar: 'Cliente', cliente_pago: 'Pago de cliente', cliente_deuda: 'Deuda de cliente', gasto: 'Gasto', gasto_anular: 'Gasto borrado',
+  cliente_guardar: 'Cliente', cliente_pago: 'Pago de cliente', cliente_deuda: 'Deuda de cliente', gasto: 'Gasto', gasto_anular: 'Gasto borrado', gastos_anular: 'Gastos corregidos',
   proveedor_guardar: 'Proveedor', deuda_guardar: 'Deuda con proveedor', deuda_pagar: 'Pago a proveedor',
   transferencia_salida: 'Pasar a otra sucursal', conteo: 'Conteo de stock', recepcion: 'Mercadería recibida',
   producto_foto: 'Foto del producto', venta_celular: 'Venta', modo_emergencia: 'Modo emergencia', encargo_guardar: 'Encargo', encargo_estado: 'Encargo',
   mayorista_guardar: 'Presupuesto mayorista', mayorista_estado: 'Presupuesto mayorista', mayorista_venta: 'Venta mayorista',
   pedido_guardar: 'Pedido a proveedor', pedido_estado: 'Pedido a proveedor', pedido_recalcular: 'Recalcular pedido', pedido_ajustar: 'Ajustar pedido mandado',
-  horario_guardar: 'Horario', valor_hora: 'Valor hora', fichaje_corregir: 'Turno corregido', fichaje_manual: 'Día a mano', fichaje_config: 'Fichaje',
+  horario_guardar: 'Horario', valor_hora: 'Valor hora', fichaje_corregir: 'Turno corregido', fichaje_manual: 'Día a mano', fichaje_anular: 'Turno borrado', dia_marcar: 'Día marcado', fichaje_config: 'Fichaje',
   sueldo_registrar: 'Sueldo', sueldo_anular: 'Anular movimiento', sueldo_perdonar: 'Faltante',
   vencimiento_guardar: 'Vencimiento', vencimiento_resolver: 'Vencimiento', vencimiento_borrar: 'Vencimiento',
   envases_config: 'Envases', medios_config: 'Medios de pago', rubros_margen: 'Ganancia por rubro'
@@ -442,6 +446,8 @@ const guardarFallidas = () => DB.set('fallidas', S.fallidas)
 const guardarEsperando = () => DB.set('esperando', [...S.esperando.values()])
 function anotarHecha (o, r) {
   const res = r.resultado || {}
+  // Un PIN no queda guardado en el historial del celular.
+  if (o && o.datos && o.datos.pin) o = Object.assign({}, o, { datos: Object.assign({}, o.datos, { pin: null }) })
   S.hechas = [Object.assign({}, o, { estado: r.estado, mensaje: res.mensaje || '', error: res.error || '', terminada: new Date().toISOString() })]
     .concat((S.hechas || []).filter((x) => x.id !== o.id)).slice(0, 150)
   DB.set('hechas', S.hechas)
@@ -514,6 +520,45 @@ async function vaciarCola () {
   }
 }
 
+// La caja marca la orden como hecha y DESPUES sube el stock y los datos nuevos:
+// con mucho para subir tarda mas de 5 segundos, y el celular se quedaba con el
+// numero viejo hasta cerrar la app (paso con una recepcion, 08-12). Por eso:
+// lo recibido se suma enseguida en lo guardado, y se vuelve a leer a los 5,
+// 20 y 45 segundos.
+function releerTrasAplicar (o, r, fn) {
+  const esperado = o && o.tipo === 'recepcion' && r.estado === 'aplicada' ? sumarRecibidoAlCatalogo(o) : null
+  const vueltas = [5000, 20000, 45000]
+  vueltas.forEach((ms, i) => setTimeout(async () => {
+    for (const k of Object.keys(S.cache)) if (/^[cd]:/.test(k)) delete S.cache[k]
+    // Si la caja todavia no subio el stock nuevo, se sigue mostrando lo
+    // recibido (hasta la ultima vuelta, que manda lo que diga la nube).
+    if (esperado && i < vueltas.length - 1) {
+      try {
+        const cat = await leerCatalogo(o.sucursal_id, true)
+        for (const p of cat) { const x = esperado[p.id]; if (x && Number(p.stock) === x.antes) p.stock = x.despues }
+      } catch (e) {}
+    }
+    if (i === 0 && fn) { try { fn(r) } catch (e) {} } else if (typeof refrescarSeccion === 'function') refrescarSeccion()
+  }, ms))
+}
+
+// Suma lo recibido al catalogo guardado; devuelve { id: { antes, despues } }.
+function sumarRecibidoAlCatalogo (o) {
+  const c = S.cache['c:' + o.sucursal_id]
+  if (!c) return null
+  const esperado = {}
+  for (const l of ((o.datos || {}).lineas || [])) {
+    const p = l.productoId && c.v.find((x) => x.id === l.productoId)
+    if (!p || !(Number(l.cantidad) > 0)) continue
+    const antes = esperado[p.id] ? esperado[p.id].antes : (Number(p.stock) || 0)
+    p.stock = (Number(p.stock) || 0) + Number(l.cantidad)
+    esperado[p.id] = { antes, despues: p.stock }
+  }
+  c.t = Date.now()
+  if (typeof refrescarSeccion === 'function') refrescarSeccion()
+  return esperado
+}
+
 // Mira cada pocos segundos como les fue a las ordenes que esperan a la caja.
 function seguirOrdenes () {
   if (S.relojOrdenes || !S.esperando.size) return
@@ -540,7 +585,7 @@ function seguirOrdenes () {
         // unos segundos antes de volver a leer, asi no se ve el valor viejo.
         const fn = S.alTerminar.get(r.id)
         S.alTerminar.delete(r.id)
-        if (o && o.silencioso) { if (fn) { try { fn(r) } catch (e) {} } } else setTimeout(() => { S.cache = {}; if (fn) { try { fn(r) } catch (e) {} } }, 5000)
+        if (o && o.silencioso) { if (fn) { try { fn(r) } catch (e) {} } } else releerTrasAplicar(o, r, fn)
       }
       if (mal.length === 1 && !bien.length) toast('✗ ' + mal[0], 'mal', 9, () => ir('mandado'))
       else if (mal.length) toast('✗ ' + mal.length + (mal.length === 1 ? ' cosa no se pudo' : ' cosas no se pudieron') + (bien.length ? ' y ' + bien.length + (bien.length === 1 ? ' salió bien' : ' salieron bien') : '') + '. Tocá para ver por qué.', 'mal', 10, () => ir('mandado'))
@@ -762,7 +807,12 @@ async function entrarAlPanel (sesion) {
     if (document.hidden) { S.ocultaDesde = Date.now(); return }
     pedirBloqueo(false)
     buscarVersionNueva(); vaciarCola(); revisarPermiso()
-    if (S.seccion === 'inicio' && !S.hojas.length) render()
+    // Volviendo de otra app despues de un rato: los datos se leen de nuevo
+    // (antes habia que cerrar la app para ver el stock recibido).
+    const fuera = Date.now() - (S.ocultaDesde || Date.now())
+    if (fuera > 20000) for (const k of Object.keys(S.cache)) if (/^[cd]:/.test(k)) delete S.cache[k]
+    seguirOrdenes()
+    if ((S.seccion === 'inicio' || fuera > 20000) && !S.hojas.length) render()
   })
   window.addEventListener('online', () => vaciarCola())
   window.addEventListener('offline', () => red(false))
@@ -856,11 +906,11 @@ function seccion (id, def) { SECCIONES[id] = def }
 // Dueño o encargado. El encargado ve lo del local; la plata, los costos y los
 // precios son del dueño. (La caja revisa lo mismo antes de aplicar cada orden.)
 // (Vencimientos y Pérdidas los ve tambien el encargado, sin lo que cuesta.)
-const SOLO_DUENIO = ['cierresemana', 'cierremes', 'envases', 'medios', 'rubrosganancia', 'personal', 'reportes', 'caja', 'gastos', 'apagar', 'proveedores', 'promos', 'cierres', 'historial', 'ventas', 'mayorista', 'metricas']
+const SOLO_DUENIO = ['empleado', 'cierresemana', 'cierremes', 'envases', 'medios', 'rubrosganancia', 'personal', 'reportes', 'caja', 'gastos', 'apagar', 'proveedores', 'promos', 'cierres', 'historial', 'ventas', 'mayorista', 'metricas']
 const PERMISOS_ENCARGADO = ['verStock', 'ajustarStock', 'contar', 'recibir', 'pasar', 'clientes', 'productoNuevo', 'fotos', 'pedidosClientes', 'vender']
-// El empleado: vender y contar stock, nada mas (y solo con el turno abierto).
-const PERMISOS_EMPLEADO = ['contar', 'vender']
-const SECCIONES_EMPLEADO = ['inicio', 'vender', 'contar', 'ajustes', 'mas', 'mandado']
+// El empleado: vender, contar stock y recibir mercaderia, nada mas (y solo con el turno abierto).
+const PERMISOS_EMPLEADO = ['contar', 'vender', 'recibir']
+const SECCIONES_EMPLEADO = ['inicio', 'vender', 'contar', 'recibir', 'ajustes', 'mas', 'mandado']
 const esEncargado = () => S.rol === 'encargado'
 const esEmpleado = () => S.rol === 'empleado'
 function puede (permiso) {
