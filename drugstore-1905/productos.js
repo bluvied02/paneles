@@ -326,7 +326,8 @@ async function hojaProducto (p, sucursalId) {
         puede('ajustarStock') ? el('button', { clase: 'btn primario grande', onclick: () => hojaAjusteStock(p, suc) }, icono('stock'), 'Ajustar stock') : null,
         puede('fotos') ? el('button', { clase: 'btn grande', onclick: () => sacarFoto(p, suc) }, icono('foto'), p.foto ? 'Cambiar la foto' : 'Sacarle una foto') : null,
         precios ? el('button', { clase: 'btn grande', onclick: () => hojaEditarProducto(p, suc) }, icono('editar'), 'Editar todo') : null,
-        esEmpleado() ? null : el('button', { clase: 'btn grande', onclick: () => { const x = extra.querySelector('[data-hist]'); if (x) x.scrollIntoView({ behavior: 'smooth' }) } }, icono('historial'), 'Historial')),
+        esEmpleado() ? null : el('button', { clase: 'btn grande', onclick: () => { const x = extra.querySelector('[data-hist]'); if (x) x.scrollIntoView({ behavior: 'smooth' }) } }, icono('historial'), 'Historial'),
+        esEmpleado() || esEncargado() ? null : el('button', { clase: 'btn grande', onclick: () => hojaMovimientos(p, suc) }, icono('stock'), 'Qué entró y qué salió')),
       extra)
   })
   // El empleado consulta precio y stock: el historial y las ventas no son para el.
@@ -348,6 +349,73 @@ async function hojaProducto (p, sucursalId) {
       el('h3', { 'data-hist': '' }, 'Cambios y movimientos'),
       cambios.length ? el('div', { clase: 'lista' }, cambios.map(itemAuditoria)) : el('p', { clase: 'sub' }, 'Sin cambios registrados todavía (se anotan desde la versión 0.11 de la caja).'))
   } catch (e) { limpiar(extra) }
+}
+
+// --- todo lo que entró y salió (30-11-2026) -----------------------------------------
+//
+// "El sistema dice 156 y hay 24": se lo pide a la caja de la sucursal (solo
+// ella tiene el registro completo) y vuelve en menos de un minuto.
+function hojaMovimientos (p, sucursalId) {
+  const suc = sucursalId || S.sucursal
+  const est = { dias: 30 }
+  const caja = el('div', {})
+  const signo = (n) => (n > 0 ? '+' : n < 0 ? '−' : '') + unidades(Math.abs(n))
+  const cuando = (iso) => new Date(iso).toLocaleString('es-AR', { weekday: 'short', day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })
+  const filtros = el('div', { clase: 'chips', estilo: { marginBottom: '10px' } })
+  const pintarFiltros = () => poner(filtros, [[7, '7 días'], [30, '30 días'], [90, '3 meses']].map(([d, t]) =>
+    el('button', { clase: 'filtro' + (est.dias === d ? ' activo' : ''), onclick: () => { est.dias = d; pintarFiltros(); pedir() } }, t)))
+  const detalle = (x) => {
+    const r = x.r || {}
+    return [r.proveedor, r.boleta ? 'boleta ' + r.boleta : '', r.cajas, r.venta ? 'ticket ' + r.venta : '', r.anulada ? '(después se anuló)' : '',
+      x.m && !/^(Venta|Recepcion de mercaderia)\b/.test(x.m) ? x.m : '', x.x || ''].filter(Boolean).join(' · ')
+  }
+  const pintar = (d) => {
+    const s = d.resumen
+    // Lo que entró de una vez y es mucho: lo marca la caja.
+    const grande = (x) => !!x.x
+    const grandes = d.filas.filter(grande).length
+    poner(caja,
+      el('div', { clase: 'dato-grande' },
+        el('div', {}, el('div', { clase: 'r' }, 'Al empezar'), el('div', { clase: 'v' }, unidades(d.stockAlEmpezar))),
+        el('div', {}, el('div', { clase: 'r' }, 'Entró'), el('div', { clase: 'v verde' }, signo(s.recibido + s.ingresado + Math.max(0, s.pases)))),
+        el('div', {}, el('div', { clase: 'r' }, 'Vendido'), el('div', { clase: 'v rojo' }, signo(s.vendido))),
+        el('div', {}, el('div', { clase: 'r' }, 'Conteos'), el('div', { clase: 'v ' + (s.conteo < 0 ? 'rojo' : s.conteo > 0 ? 'verde' : '') }, signo(s.conteo))),
+        s.perdido || s.devuelto || s.pases < 0 ? el('div', {}, el('div', { clase: 'r' }, 'Otras salidas'), el('div', { clase: 'v rojo' }, signo(s.perdido + s.devuelto + Math.min(0, s.pases)))) : null,
+        el('div', {}, el('div', { clase: 'r' }, 'Ahora (sistema)'), el('div', { clase: 'v' }, unidades(d.stockHoy)))),
+      grandes ? el('div', { clase: 'aviso' }, el('b', {}, grandes === 1 ? 'Una carga para mirar (en amarillo)' : grandes + ' cargas para mirar (en amarillo)'), 'Entró mucho más de lo normal de una sola vez. Compará con la boleta: si dice menos, ahí está la diferencia.') : null,
+      d.completo ? null : el('p', { clase: 'sub' }, 'Lo más viejo no está guardado en la caja: se muestra desde donde hay.'),
+      d.filas.length ? el('div', { clase: 'lista' }, d.filas.map((x) => el('div', { clase: 'item', estilo: grande(x) ? { background: 'var(--ambar-suave)' } : null },
+        el('div', { clase: 'cuerpo' },
+          el('b', {}, x.n + (x.k ? ' (' + x.k + ' tickets)' : '')),
+          el('div', { clase: 'sub' }, cuando(x.ts) + (x.u ? ' · ' + x.u + (x.o === 'celular' ? ' (celular)' : '') : '')),
+          detalle(x) ? el('div', { clase: 'sub', estilo: { whiteSpace: 'normal' } }, detalle(x)) : null),
+        el('div', { estilo: { textAlign: 'right', whiteSpace: 'nowrap' } },
+          el('b', { clase: x.c < 0 ? 'rojo' : 'verde' }, signo(x.c)),
+          el('div', { clase: 'sub' }, 'quedó ' + unidades(x.q)))))) : el('p', { clase: 'sub' }, 'Sin movimientos en este período.'),
+      d.recortado ? el('p', { clase: 'sub' }, 'Hay ' + d.recortado + ' movimientos más viejos: miralos en la caja (Stock → el producto → Ver todo lo que entró y salió).') : null)
+  }
+  const pedir = () => {
+    poner(caja, el('div', { clase: 'aviso' }, el('b', {}, 'Pidiéndoselo a la caja de ' + nombreSucursal(suc) + '…'), 'Tarda hasta un minuto. La caja tiene que estar prendida.'))
+    const pedido = est.pedido = {}
+    mandarOrden(suc, 'movimientos_producto', { productoId: p.id, dias: est.dias }, {
+      callado: true,
+      silencioso: true,
+      texto: 'Movimientos de ' + p.descripcion,
+      alTerminar: (r) => {
+        if (est.pedido !== pedido) return
+        const res = r.resultado || {}
+        if (r.estado === 'aplicada' && res.datos) pintar(res.datos)
+        else poner(caja, el('div', { clase: 'aviso mal' }, el('b', {}, 'No se pudo'), res.error || 'La caja no respondió.'))
+      }
+    })
+  }
+  pintarFiltros()
+  abrirHoja({
+    titulo: 'Qué entró y qué salió · ' + p.descripcion,
+    completa: true,
+    cuerpo: el('div', {}, filtros, caja)
+  })
+  pedir()
 }
 
 // --- cambiar el precio ----------------------------------------------------------
