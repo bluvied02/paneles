@@ -1,0 +1,27 @@
+{
+  "name": "Tienda online",
+  "short_name": "Tienda",
+  "description": "Pedí online y te lo llevamos: golosinas, bebidas, almacén, combos y más.",
+  "id": "tienda.html",
+  "start_url": "tienda.html",
+  "categories": ["shopping", "food"],
+  "scope": "tienda.html",
+  "display": "standalone",
+  "background_color": "#ffffff",
+  "theme_color": "#0b4fd6",
+  "lang": "es-AR",
+  "icons": [
+    {
+      "src": "icono-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "icono-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    }
+  ]
+}
