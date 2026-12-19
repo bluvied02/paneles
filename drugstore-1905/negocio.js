@@ -536,6 +536,7 @@ function hojaCliente (c) {
         c.telefono ? el('a', { clase: 'item', href: linkWhatsApp(c.telefono, c.saldo > 0 ? recordatorio : ''), target: '_blank', rel: 'noreferrer' }, icono('mensaje'), el('div', { clase: 'cuerpo' }, el('b', {}, 'WhatsApp'), el('div', { clase: 'sub' }, c.saldo > 0 ? 'Con un recordatorio del saldo' : 'Mandar un mensaje')), icono('flecha')) : null,
         c.documento ? el('div', { clase: 'item' }, el('div', { clase: 'cuerpo' }, el('b', {}, c.documento), el('div', { clase: 'sub' }, 'DNI / CUIT'))) : null,
         c.nota ? el('div', { clase: 'item' }, el('div', { clase: 'cuerpo' }, el('b', { estilo: { whiteSpace: 'normal' } }, c.nota), el('div', { clase: 'sub' }, 'Nota / dirección'))) : null,
+        el('button', { clase: 'item', onclick: () => hojaResumenCuenta(c, suc) }, icono('reportes'), el('div', { clase: 'cuerpo' }, el('b', {}, 'Resumen en PDF'), el('div', { clase: 'sub' }, 'Todo lo que compró y pagó, con fecha y hora, para mandárselo')), icono('flecha')),
         el('button', { clase: 'item', onclick: () => hojaClienteEditar(c) }, icono('editar'), el('div', { clase: 'cuerpo' }, el('b', {}, 'Editar datos')), icono('flecha'))),
       el('h3', {}, 'Movimientos'),
       c.movimientos.length ? el('div', { clase: 'lista', estilo: { margin: '0 -16px' } }, c.movimientos.map((m) => el('div', { clase: 'item' + (m.anulada || m.anulado ? ' inactivo' : '') },
@@ -547,6 +548,238 @@ function hojaCliente (c) {
           m.anulable && m.id && !esEncargado() && !esEmpleado() ? el('button', { clase: 'btn chico', estilo: { marginTop: '6px' }, onclick: () => hojaAnularPagoCliente(c, m, suc) }, 'Anular este pago') : null),
         el('div', { clase: 'fin' }, el('b', { clase: 'num ' + (m.importe < 0 ? 'verde' : '') }, (m.importe < 0 ? '−' : '+') + plata(Math.abs(m.importe)).replace('−', '')), el('div', { clase: 'sub num' }, 'saldo ' + plata(m.saldo)))))) : vacio('Sin movimientos todavía.'))
   })
+}
+
+// --- resumen de la cuenta en PDF ---------------------------------------------------
+//
+// Lo arma la caja (orden cuenta_detalle: cada compra con sus productos y
+// precios, lo pagado en el momento, cada pago con su medio, el saldo) y el
+// celular lo pasa a un PDF para mandarle al cliente por WhatsApp.
+
+const hoyIso = () => isoLocal(new Date())
+const PERIODOS_CUENTA = [
+  ['deuda', 'Lo que debe ahora', () => 'deuda'],
+  ['mes', 'Este mes', () => hoyIso().slice(0, 8) + '01'],
+  ['30', 'Últimos 30 días', () => isoLocal(new Date(Date.now() - 29 * 86400000))],
+  ['90', 'Últimos 3 meses', () => isoLocal(new Date(Date.now() - 89 * 86400000))],
+  ['todo', 'Toda la cuenta', () => 'todo']
+]
+
+function hojaResumenCuenta (c, suc) {
+  const est = { periodo: c.saldo > 0 ? 'deuda' : '30', datos: null, blob: null, pedido: null }
+  const filtros = el('div', { clase: 'filtros' })
+  const caja = el('div', {})
+  const pintarFiltros = () => poner(filtros, PERIODOS_CUENTA.filter(([id]) => id !== 'deuda' || c.saldo > 0)
+    .map(([id, t]) => el('button', { clase: 'filtro' + (est.periodo === id ? ' activo' : ''), onclick: () => { if (est.periodo === id) return; est.periodo = id; pintarFiltros(); pedir() } }, t)))
+  const nombreArchivo = () => ('Resumen de cuenta - ' + c.nombre + ' - ' + hoyIso()).replace(/[\\/:*?"<>|]+/g, '-') + '.pdf'
+  const textoMensaje = (d) => 'Hola ' + c.nombre.split(' ')[0] + ', te paso el resumen de tu cuenta en ' + (d.negocio.nombre || S.negocio) + '. ' +
+    (d.saldo > 0 ? 'Saldo a pagar: ' + pesosMay(d.saldo) + '.' : d.saldo < 0 ? 'Tenés ' + pesosMay(-d.saldo) + ' a favor.' : 'Tu cuenta está al día.') + ' ¡Gracias!'
+  const listo = (d) => {
+    const compras = d.movs.filter((m) => m.importe > 0 && m.tipo !== 'pago_anulado').length
+    const pagos = d.movs.filter((m) => m.tipo === 'pago' && !m.anulado).length
+    poner(caja,
+      el('div', { clase: 'aviso ok' }, el('b', {}, 'El PDF está listo'),
+        compras + (compras === 1 ? ' compra' : ' compras') + ' y ' + pagos + (pagos === 1 ? ' pago' : ' pagos') + ' · saldo ' + plata(d.saldo) +
+        (d.movs.some((m) => m.sinDetalle) ? '. Algunas compras viejas salen sin el detalle de productos (ya no están en la caja).' : '')),
+      el('div', { clase: 'acciones-grandes' },
+        el('button', { clase: 'btn primario grande', onclick: () => compartirPdfCuenta(est.blob, nombreArchivo(), textoMensaje(d), c.telefono) }, icono('mensaje'), 'Mandar el PDF'),
+        el('button', { clase: 'btn grande', onclick: () => descargarPdf(est.blob, nombreArchivo()) }, icono('flecha'), 'Descargarlo')))
+  }
+  const pedir = () => {
+    est.blob = null
+    poner(caja, el('div', { clase: 'aviso' }, el('b', {}, 'Pidiéndoselo a la caja de ' + nombreSucursal(suc) + '…'), 'Tarda hasta un minuto. La caja tiene que estar prendida.'))
+    const pedido = est.pedido = {}
+    const periodo = PERIODOS_CUENTA.find((p) => p[0] === est.periodo)
+    mandarOrden(suc, 'cuenta_detalle', { clienteId: c.id, desde: periodo[2]() }, {
+      callado: true,
+      silencioso: true,
+      texto: 'Resumen de ' + c.nombre,
+      alTerminar: async (r) => {
+        if (est.pedido !== pedido) return
+        const res = r.resultado || {}
+        if (r.estado !== 'aplicada' || !res.datos) return poner(caja, el('div', { clase: 'aviso mal' }, el('b', {}, 'No se pudo'), res.error || 'La caja no respondió.'))
+        poner(caja, el('div', { clase: 'aviso' }, el('b', {}, 'Armando el PDF…')))
+        try {
+          est.blob = await armarPdfCuenta(res.datos, periodo[1])
+          if (est.pedido === pedido) listo(res.datos)
+        } catch (err) { poner(caja, el('div', { clase: 'aviso mal' }, el('b', {}, 'No se pudo armar el PDF'), err.message)) }
+      }
+    })
+  }
+  pintarFiltros()
+  abrirHoja({
+    titulo: 'Resumen de cuenta · ' + c.nombre,
+    completa: true,
+    cuerpo: el('div', {}, el('p', { clase: 'sub' }, '¿Qué período querés mandarle?'), filtros, caja)
+  })
+  pedir()
+}
+
+function descargarPdf (blob, nombre) {
+  if (!blob) return
+  const a = el('a', { href: URL.createObjectURL(blob), download: nombre })
+  document.body.append(a)
+  a.click()
+  a.remove()
+}
+
+// En el telefono abre "Compartir" (WhatsApp, mail...). Si no se puede
+// compartir archivos, lo descarga y abre el chat del cliente.
+async function compartirPdfCuenta (blob, nombre, texto, telefono) {
+  if (!blob) return
+  const archivo = new File([blob], nombre, { type: 'application/pdf' })
+  if (navigator.canShare && navigator.canShare({ files: [archivo] })) {
+    try { await navigator.share({ files: [archivo], title: nombre.replace(/\.pdf$/, ''), text: texto }); return } catch (err) { if (err && err.name === 'AbortError') return }
+  }
+  descargarPdf(blob, nombre)
+  if (numeroWhatsApp(telefono)) window.open(linkWhatsApp(telefono, texto), '_blank')
+  toast('PDF descargado: adjuntalo en el chat', 'ok', 5)
+}
+
+async function armarPdfCuenta (d, nombrePeriodo) {
+  for (const s of SCRIPTS_PDF) await cargarScriptMay(s)
+  const { jsPDF } = window.jspdf
+  const doc = new jsPDF({ unit: 'mm', format: 'a4' })
+  const n = d.negocio || {}
+  const color = colorRgb(n.colorPrimario)
+  const gris = [100, 110, 125]
+  const negro = [26, 34, 51]
+  const rojo = [190, 30, 45]
+  const verde = [11, 122, 69]
+  const $ = (c) => (c < 0 ? '-' : '') + pesosMay(Math.abs(c))
+  const fh = (iso) => { const f = new Date(iso); return fechaMay(iso) + ' ' + String(f.getHours()).padStart(2, '0') + ':' + String(f.getMinutes()).padStart(2, '0') }
+  // Lo que Helvetica no tiene (emojis, signos raros) se cae del texto.
+  const limpio = (t) => String(t == null ? '' : t).replace(/[−–—]/g, '-').replace(/[^\x20-\x7E\xA0-\xFF\n]/g, '')
+
+  // Encabezado: el negocio a la izquierda, el titulo a la derecha.
+  let y = 16
+  let xTexto = 14
+  let logo = n.logo
+  if (logo && (!/^data:image\/(png|jpe?g)/i.test(logo) || logo.length > 400000)) logo = await logoPng(logo).catch(() => null)
+  if (logo) {
+    try { doc.addImage(logo, /png/i.test(logo) ? 'PNG' : 'JPEG', 14, 10, 22, 22); xTexto = 40 } catch (e) { /* sin logo */ }
+  }
+  doc.setFont('helvetica', 'bold').setFontSize(15).setTextColor(...negro).text(limpio(n.nombre || S.negocio), xTexto, y + 2)
+  doc.setFont('helvetica', 'normal').setFontSize(8.5).setTextColor(...gris)
+  const contacto = [n.telefono, n.whatsapp ? 'WhatsApp ' + n.whatsapp : '', n.instagram ? '@' + String(n.instagram).replace(/^@/, '') : ''].filter(Boolean).join(' · ')
+  let yy = y + 7
+  for (const t of [[n.sucursal, n.direccion].filter(Boolean).join(' · '), contacto].filter(Boolean)) { doc.text(limpio(t), xTexto, yy); yy += 4.3 }
+  doc.setFont('helvetica', 'bold').setFontSize(8).setTextColor(...color).text('RESUMEN DE CUENTA', 196, y - 2, { align: 'right' })
+  doc.setFont('helvetica', 'normal').setFontSize(8.5).setTextColor(...gris)
+  doc.text('Emitido el ' + fh(d.armado), 196, y + 3, { align: 'right' })
+  doc.text('Período: ' + (d.desde ? 'desde el ' + fechaMay(d.desde) + (nombrePeriodo === 'Lo que debe ahora' ? ' (lo que debe)' : '') : 'toda la cuenta'), 196, y + 7.5, { align: 'right' })
+  y = Math.max(yy, 34) + 1
+  doc.setDrawColor(...color).setLineWidth(0.8).line(14, y, 196, y)
+  y += 5
+
+  // El cliente.
+  const c = d.cliente
+  doc.setFillColor(243, 246, 251).roundedRect(14, y, 182, 17, 2, 2, 'F')
+  doc.setFont('helvetica', 'normal').setFontSize(7.5).setTextColor(...gris).text('CLIENTE', 18, y + 5)
+  doc.setFont('helvetica', 'bold').setFontSize(11.5).setTextColor(...negro).text(limpio(c.nombre), 18, y + 10.5)
+  doc.setFont('helvetica', 'normal').setFontSize(8.5).setTextColor(...gris).text(limpio([c.telefono ? 'Tel. ' + c.telefono : '', c.documento ? 'DNI/CUIT ' + c.documento : ''].filter(Boolean).join(' · ')), 18, y + 14.5)
+  if (c.limite) doc.text('Límite de cuenta ' + $(c.limite), 192, y + 14.5, { align: 'right' })
+  y += 22
+
+  // Los numeros grandes.
+  const compras = d.movs.filter((m) => m.importe > 0).reduce((s, m) => s + m.importe, 0)
+  const pagos = -d.movs.filter((m) => m.importe < 0).reduce((s, m) => s + m.importe, 0)
+  const cajas = [
+    d.desde ? ['SALDO ANTERIOR', $(d.saldoAnterior), negro] : null,
+    ['COMPRAS A CUENTA', $(compras), negro],
+    ['PAGOS', $(pagos), verde],
+    [d.saldo < 0 ? 'SALDO A FAVOR' : 'SALDO ACTUAL', $(Math.abs(d.saldo)), d.saldo > 0 ? rojo : verde]
+  ].filter(Boolean)
+  const ancho = (182 - (cajas.length - 1) * 3) / cajas.length
+  cajas.forEach(([t, v, col], i) => {
+    const x = 14 + i * (ancho + 3)
+    doc.setDrawColor(201, 210, 223).setLineWidth(0.3).roundedRect(x, y, ancho, 15, 2, 2)
+    doc.setFont('helvetica', 'normal').setFontSize(7).setTextColor(...gris).text(t, x + 3, y + 5)
+    doc.setFont('helvetica', 'bold').setFontSize(11).setTextColor(...col).text(v, x + 3, y + 11.5)
+  })
+  y += 20
+
+  // El detalle, renglon por renglon. Cada compra lleva debajo sus productos.
+  const body = []
+  const sub = (texto, extra) => body.push([{ content: '', styles: { cellPadding: { top: 0, bottom: 0.6, left: 2, right: 2 } } }, { content: limpio(texto), colSpan: 4, styles: Object.assign({ fontSize: 7.5, textColor: gris, cellPadding: { top: 0, bottom: 0.6, left: 5, right: 2 } }, extra || {}) }])
+  if (d.desde) body.push([{ content: '', styles: {} }, { content: 'Saldo anterior', styles: { fontStyle: 'italic', textColor: gris } }, '', '', { content: $(d.saldoAnterior), styles: { halign: 'right', fontStyle: 'bold' } }])
+  if (d.recortado) sub('(Hay ' + d.recortado + ' movimientos más viejos sumados en el saldo anterior.)')
+  for (const m of d.movs) {
+    const tachado = m.anulado || (m.venta && m.venta.anulada)
+    const titulo = m.nombre + (m.numero ? ' N° ' + m.numero : '') + (m.tipo === 'pago' && m.medio ? ' · ' + m.medio : '') + (m.anulado ? ' (anulado)' : m.venta && m.venta.anulada ? ' (anulada)' : '')
+    const estiloFila = { fontStyle: 'bold', textColor: tachado ? gris : negro }
+    const fondo = [243, 246, 251]
+    body.push([
+      { content: fh(m.ts), styles: { textColor: gris, fontSize: 7.5, fillColor: fondo } },
+      { content: limpio(titulo), styles: Object.assign({ fillColor: fondo }, estiloFila) },
+      { content: m.importe > 0 ? $(m.importe) : '', styles: { halign: 'right', textColor: tachado ? gris : negro, fillColor: fondo } },
+      { content: m.importe < 0 ? $(-m.importe) : '', styles: { halign: 'right', textColor: tachado ? gris : verde, fillColor: fondo } },
+      { content: $(m.saldo), styles: { halign: 'right', fontStyle: 'bold', textColor: m.saldo > 0 ? negro : verde, fillColor: fondo } }
+    ])
+    if (m.venta) {
+      for (const it of m.venta.items) sub(unidades(it[1]) + ' × ' + it[0] + '   ' + pesosMay(it[2]) + ' c/u   =  ' + pesosMay(it[3]))
+      const partes = []
+      if (m.venta.descuento) partes.push('Descuento ' + pesosMay(m.venta.descuento))
+      if (m.venta.recargo) partes.push('Recargo tarjeta ' + pesosMay(m.venta.recargo))
+      partes.push('Total ' + pesosMay(m.venta.total))
+      for (const [medio, imp] of m.venta.otros) partes.push('pagó en el momento ' + medio + ' ' + pesosMay(imp))
+      if (m.venta.otros.length) partes.push('quedó a cuenta ' + pesosMay(m.importe))
+      sub(partes.join('  ·  '), { fontStyle: 'bold' })
+    } else if (m.sinDetalle) {
+      sub('(El detalle de esta compra ya no está guardado en la caja.)')
+    }
+    if (m.motivo) sub(m.motivo)
+  }
+  if (!d.movs.length) sub('No hubo movimientos en este período.')
+  doc.autoTable({
+    startY: y,
+    margin: { left: 14, right: 14, bottom: 16 },
+    head: [['Fecha y hora', 'Detalle', 'Compra', 'Pago', 'Saldo']],
+    body,
+    theme: 'plain',
+    styles: { font: 'helvetica', fontSize: 8.5, cellPadding: { top: 1.8, bottom: 1.2, left: 2, right: 2 }, textColor: negro, overflow: 'linebreak' },
+    headStyles: { fillColor: color, textColor: 255, fontStyle: 'bold', fontSize: 8 },
+    columnStyles: { 0: { cellWidth: 27 }, 2: { halign: 'right', cellWidth: 25 }, 3: { halign: 'right', cellWidth: 25 }, 4: { halign: 'right', cellWidth: 26 } },
+    didParseCell: (h) => { if (h.section === 'head' && h.column.index >= 2) h.cell.styles.halign = 'right' }
+  })
+  y = doc.lastAutoTable.finalY + 7
+  const lugar = (alto) => { if (y + alto > 280) { doc.addPage(); y = 18 } }
+
+  // Lo que queda por pagar, compra por compra.
+  if (d.saldo > 0 && d.pendientes.length) {
+    lugar(20)
+    doc.setFont('helvetica', 'bold').setFontSize(10).setTextColor(...negro).text('Lo que queda por pagar', 14, y)
+    y += 2
+    doc.autoTable({
+      startY: y,
+      margin: { left: 14, right: 14, bottom: 16 },
+      head: [['Fecha', 'Qué', 'Importe', 'Falta pagar']],
+      theme: 'striped',
+      body: d.pendientes.map((p) => [fh(p.ts), limpio(p.nombre + (p.numero ? ' N° ' + p.numero : '')), pesosMay(p.importe), pesosMay(p.resta)]),
+      styles: { font: 'helvetica', fontSize: 8.5, cellPadding: 1.6, textColor: negro },
+      headStyles: { fillColor: [243, 246, 251], textColor: gris, fontStyle: 'bold', fontSize: 7.5 },
+      columnStyles: { 0: { cellWidth: 30 }, 2: { halign: 'right', cellWidth: 30 }, 3: { halign: 'right', cellWidth: 30, fontStyle: 'bold' } },
+      didParseCell: (h) => { if (h.section === 'head' && h.column.index >= 2) h.cell.styles.halign = 'right' }
+    })
+    y = doc.lastAutoTable.finalY + 6
+  }
+
+  // El total, bien grande.
+  lugar(24)
+  doc.setFillColor(...(d.saldo > 0 ? [253, 236, 238] : [231, 246, 238])).roundedRect(108, y, 88, 16, 2, 2, 'F')
+  doc.setFont('helvetica', 'bold').setFontSize(8).setTextColor(...gris).text(d.saldo > 0 ? 'TOTAL A PAGAR' : d.saldo < 0 ? 'SALDO A FAVOR' : 'CUENTA AL DÍA', 112, y + 6)
+  doc.setFontSize(15).setTextColor(...(d.saldo > 0 ? rojo : verde)).text($(Math.abs(d.saldo)), 192, y + 11.5, { align: 'right' })
+  doc.setFont('helvetica', 'normal').setFontSize(8.5).setTextColor(...gris).text('¡Gracias por tu confianza!', 14, y + 9)
+
+  // Pie de cada hoja.
+  const hojas = doc.getNumberOfPages()
+  for (let i = 1; i <= hojas; i++) {
+    doc.setPage(i)
+    doc.setFont('helvetica', 'normal').setFontSize(7.5).setTextColor(...gris)
+    doc.text(limpio((n.nombre || S.negocio) + ' · Resumen de cuenta de ' + c.nombre), 14, 290)
+    doc.text('Hoja ' + i + ' de ' + hojas, 196, 290, { align: 'right' })
+  }
+  return doc.output('blob')
 }
 
 function hojaPagoCliente (c, suc) {
@@ -725,16 +958,42 @@ function itemCierre (c) {
 
 // --- GASTOS ----------------------------------------------------------------------
 
+// Los meses que se pueden mirar: este y los 12 anteriores ('AAAA-MM').
+function mesesGastos () {
+  const h = hoyISO()
+  const lista = []
+  let a = Number(h.slice(0, 4))
+  let m = Number(h.slice(5, 7))
+  for (let i = 0; i < 13; i++) {
+    lista.push(a + '-' + String(m).padStart(2, '0'))
+    m--
+    if (!m) { m = 12; a-- }
+  }
+  return lista
+}
+
 async function secGastos () {
   if (!S.sucursal) return pintarSeccion('gastos', cabecera('Gastos'), el('div', { clase: 'tarjeta' }, vacio('Todavía no hay sucursales conectadas.', 'gastos')))
-  const d = datosDe(await leerDatos('gastos'))
-  if (!d) return pintarSeccion('gastos', cabecera('Gastos', nombreSucursal(S.sucursal)), el('div', { clase: 'tarjeta' }, vacio('La caja todavía no subió los gastos. Aparecen después de actualizarla a la versión 0.11.', 'gastos')))
+  // Este mes viene en 'gastos'; los anteriores, uno por clave ('gastos_mes:AAAA-MM').
+  const meses = mesesGastos()
+  if (!meses.includes(S.gastosMes)) S.gastosMes = meses[0]
+  const esteMes = S.gastosMes === meses[0]
+  const nombreMes = (x) => new Date(Number(x.slice(0, 4)), Number(x.slice(5, 7)) - 1, 1).toLocaleDateString('es-AR', { month: 'long', year: 'numeric' })
+  const elegir = el('select', { onchange: (ev) => { S.gastosMes = ev.target.value; refrescarSeccion() } }, meses.map((x, i) => el('option', { valor: x }, i ? nombreMes(x) : 'Este mes (' + nombreMes(x) + ')')))
+  elegir.value = S.gastosMes
+  const actual = datosDe(await leerDatos('gastos'))
+  const d = esteMes ? actual : datosDe(await leerDatos('gastos_mes:' + S.gastosMes).catch(() => ({})))
+  if (!d) {
+    return pintarSeccion('gastos', cabecera('Gastos', nombreSucursal(S.sucursal)), el('label', { clase: 'campo' }, elegir),
+      el('div', { clase: 'tarjeta' }, vacio(esteMes ? 'La caja todavía no subió los gastos. Aparecen después de actualizarla a la versión 0.11.' : 'Sin gastos en ' + nombreMes(S.gastosMes) + '. Si había, la caja los sube en unos minutos (necesita la versión 0.77 o más nueva).', 'gastos')))
+  }
   const pendientes = (d.fijos || []).filter((f) => f.estado !== 'pagado')
   pintarSeccion('gastos',
-    cabecera('Gastos', nombreSucursal(S.sucursal) + ' · ' + d.mes, el('button', { clase: 'btn primario', onclick: () => hojaGasto(d) }, icono('sumar'), 'Cargar gasto')),
+    cabecera('Gastos', nombreSucursal(S.sucursal) + ' · ' + nombreMes(S.gastosMes), el('button', { clase: 'btn primario', onclick: () => hojaGasto(actual || d) }, icono('sumar'), 'Cargar gasto')),
+    el('label', { clase: 'campo' }, elegir),
     el('div', { clase: 'kpis' },
-      kpi('Gastos del mes', plata(d.total), delta(d.total, d.totalAnterior || null, 'mes pasado', true), { clase: 'principal' }),
-      kpi('Hoy', plata(d.hoy)),
+      kpi(esteMes ? 'Gastos del mes' : 'Gastos de ' + nombreMes(S.gastosMes).split(' ')[0], plata(d.total), delta(d.total, d.totalAnterior || null, 'mes anterior', true), { clase: 'principal' }),
+      esteMes ? kpi('Hoy', plata(d.hoy)) : kpi('Cantidad', String(d.cantidad || 0)),
       kpi('Fijos por pagar', String(pendientes.length), pendientes.length ? pendientes.map((f) => f.nombre).slice(0, 2).join(', ') : 'todos pagados', { clase: pendientes.some((f) => f.estado === 'vencido') ? 'mal' : '' })),
     el('div', { clase: 'grilla' },
       el('div', { clase: 'tarjeta' }, el('h2', {}, 'Por categoría'),
@@ -742,10 +1001,60 @@ async function secGastos () {
       pendientes.length || (d.fijos || []).length ? el('div', { clase: 'tarjeta' }, el('h2', {}, 'Gastos fijos del mes'),
         d.fijos.map((f) => el('div', { clase: 'fila' }, el('div', { clase: 'izq' }, el('b', {}, f.nombre), el('div', { clase: 'sub' }, f.estado === 'pagado' ? 'Pagado · ' + plata(f.pagado) : (f.estado === 'vencido' ? 'Venció el ' : 'Vence el ') + fechaCorta(f.vence) + (f.importe ? ' · ' + plata(f.importe) : ''))),
           el('span', { clase: 'chip ' + (f.estado === 'pagado' ? 'ok' : f.estado === 'vencido' ? 'mal' : 'alerta') }, f.estado === 'pagado' ? 'Pagado' : f.estado === 'vencido' ? 'Vencido' : 'Pendiente')))) : null),
-    el('h3', {}, 'Los gastos del mes'),
-    el('div', { clase: 'tarjeta sin-relleno' }, d.lista.length ? el('div', { clase: 'lista' }, d.lista.map((g) => el('div', { clase: 'item' + (g.anulado ? ' inactivo' : ''), onclick: () => hojaDetalleGasto(g) },
-      el('div', { clase: 'cuerpo' }, el('b', {}, g.detalle), el('div', { clase: 'sub' }, fechaCorta(g.fecha) + ' · ' + g.categoria + ' · ' + g.medio + (g.usuario ? ' · ' + g.usuario : '') + (g.anulado ? ' · borrado' : ''))),
-      el('div', { clase: 'fin' }, el('b', { clase: 'num' }, g.anulado ? el('s', {}, plata(g.importe)) : plata(g.importe)))))) : vacio('Todavía no hay gastos este mes.', 'gastos')))
+    el('div', { clase: 'fila' }, el('h3', {}, esteMes ? 'Los gastos del mes' : 'Los gastos de ' + nombreMes(S.gastosMes)),
+      d.lista.some((g) => !g.anulado && g.id) ? el('button', { clase: 'btn', onclick: () => { S.gastosElegir = !S.gastosElegir; S.gastosTildados = new Set(); refrescarSeccion() } }, S.gastosElegir ? 'Listo' : 'Elegir varios') : null),
+    S.gastosElegir ? barraGastosElegidos(d) : null,
+    el('div', { clase: 'tarjeta sin-relleno' }, d.lista.length ? el('div', { clase: 'lista' }, d.lista.map((g) => itemGasto(g))) : vacio('Todavía no hay gastos este mes.', 'gastos')))
+}
+
+function itemGasto (g) {
+  const elegible = S.gastosElegir && !g.anulado && g.id
+  const tilde = elegible ? el('input', { type: 'checkbox', checked: S.gastosTildados.has(g.id), onclick: (ev) => ev.preventDefault() }) : null
+  const estado = g.anulado ? (g.comoRetiro ? ' · pasado a retiro' : ' · borrado') : ''
+  return el('div', {
+    clase: 'item' + (g.anulado ? ' inactivo' : ''),
+    onclick: () => {
+      if (!S.gastosElegir) return hojaDetalleGasto(g)
+      if (!elegible) return
+      if (S.gastosTildados.has(g.id)) S.gastosTildados.delete(g.id)
+      else S.gastosTildados.add(g.id)
+      refrescarSeccion()
+    }
+  },
+  tilde ? el('div', { clase: 'tilde-gasto' }, tilde) : null,
+  el('div', { clase: 'cuerpo' }, el('b', {}, g.detalle), el('div', { clase: 'sub' }, fechaCorta(g.fecha) + ' · ' + g.categoria + ' · ' + g.medio + (g.usuario ? ' · ' + g.usuario : '') + estado)),
+  el('div', { clase: 'fin' }, el('b', { clase: 'num' }, g.anulado ? el('s', {}, plata(g.importe)) : plata(g.importe))))
+}
+
+// Modo "Elegir varios": los chicos cargaron como gasto lo que era un retiro de
+// caja (pan, leña...). Se tildan y se pasan todos juntos.
+function barraGastosElegidos (d) {
+  const suc = S.sucursal
+  const elegidos = d.lista.filter((g) => S.gastosTildados.has(g.id) && !g.anulado)
+  const deCaja = elegidos.filter((g) => g.origen === 'caja')
+  const total = elegidos.reduce((s, g) => s + g.importe, 0)
+  const todosElegibles = d.lista.filter((g) => !g.anulado && g.id)
+  const terminar = () => { S.gastosElegir = false; S.gastosTildados = new Set(); refrescarSeccion() }
+  const mandar = (lista, comoRetiro) => {
+    if (!lista.length) return
+    const que = comoRetiro ? 'pasar a retiro de caja' : 'borrar'
+    const motivo = comoRetiro ? 'Era retiro de caja, no gasto' : prompt('¿Por qué se borran? (ej: se cargaron dos veces)')
+    if (!motivo || !motivo.trim()) return
+    if (comoRetiro && !confirm('¿' + que[0].toUpperCase() + que.slice(1) + ' ' + lista.length + (lista.length === 1 ? ' gasto' : ' gastos') + ' por ' + plata(lista.reduce((s, g) => s + g.importe, 0)) + '?\n\nDejan de sumar como gasto. La plata sigue contando como que salió del cajón, así la caja no da sobrante.')) return
+    // Borrar va de a uno con la orden de siempre (la entiende cualquier caja);
+    // pasar a retiro necesita la caja 0.80 o mas nueva.
+    if (!comoRetiro) lista.forEach((g, i) => mandarOrden(suc, 'gasto_anular', { id: g.id, motivo: motivo.trim() }, { texto: 'Gasto borrado: ' + g.detalle, callado: i > 0, alTerminar: i === lista.length - 1 ? refrescarSeccion : null }))
+    else mandarOrden(suc, 'gastos_anular', { ids: lista.map((g) => g.id), motivo: motivo.trim(), comoRetiro }, { texto: lista.length + ' gastos a retiro de caja', alTerminar: refrescarSeccion })
+    terminar()
+  }
+  return el('div', { clase: 'tarjeta barra-gastos' },
+    el('div', { clase: 'fila' },
+      el('b', {}, elegidos.length ? elegidos.length + (elegidos.length === 1 ? ' elegido · ' : ' elegidos · ') + plata(total) : 'Tocá los gastos que querés corregir'),
+      el('button', { clase: 'btn', onclick: () => { S.gastosTildados = elegidos.length === todosElegibles.length ? new Set() : new Set(todosElegibles.map((g) => g.id)); refrescarSeccion() } }, elegidos.length === todosElegibles.length ? 'Ninguno' : 'Todos')),
+    elegidos.length && deCaja.length < elegidos.length ? el('div', { clase: 'sub' }, (elegidos.length - deCaja.length) + ' no salieron del efectivo de la caja: esos solo se pueden borrar.') : null,
+    el('div', { clase: 'acciones' },
+      el('button', { clase: 'btn primario', disabled: !deCaja.length, onclick: () => mandar(deCaja, true) }, 'Pasar a retiro de caja' + (deCaja.length ? ' (' + deCaja.length + ')' : '')),
+      el('button', { clase: 'btn peligro', disabled: !elegidos.length, onclick: () => mandar(elegidos, false) }, 'Borrar' + (elegidos.length ? ' (' + elegidos.length + ')' : ''))))
 }
 
 function hojaDetalleGasto (g) {
@@ -758,7 +1067,7 @@ function hojaDetalleGasto (g) {
       el('div', { clase: 'fila' }, el('span', {}, 'Cómo se pagó'), el('b', {}, g.medio)),
       el('div', { clase: 'fila' }, el('span', {}, 'Importe'), el('b', {}, plata(g.importe))),
       g.usuario ? el('div', { clase: 'fila' }, el('span', {}, 'Lo cargó'), el('b', {}, g.usuario)) : null,
-      g.anulado ? el('p', { clase: 'sub' }, 'Borrado: ' + (g.motivoAnulacion || 'sin detalle')) : null,
+      g.anulado ? el('p', { clase: 'sub' }, (g.comoRetiro ? 'Pasado a retiro de caja: ' : 'Borrado: ') + (g.motivoAnulacion || 'sin detalle')) : null,
       !g.anulado && g.origen === 'caja' ? el('p', { clase: 'sub' }, g.cajaAbierta ? 'Salió de la caja del turno abierto: al borrarlo, esa plata vuelve a contar en el cajón.' : 'Salió de la caja de un turno ya cerrado: el arqueo de ese turno queda como estaba.') : null),
     botones: g.anulado || !g.id ? [] : [{ texto: 'Borrar gasto', peligro: true, alTocar: () => {
       const razon = prompt('¿Por qué se borra el gasto? (ej: se cargó dos veces)')
